@@ -30,12 +30,59 @@ export function shipmentLabelCsv(shipments, state = null) {
   const csvValue = value => { const text=String(value ?? ''); const safe=/^[=+\-@]/.test(text) ? `'${text}` : text; return /[",\r\n]/.test(safe) ? `"${safe.replaceAll('"','""')}"` : safe; };
   const headers=['shipmentId','status','trackingNumber','createdAt','recipient','postalCode','prefecture','city','line1','line2','phone','cards'];
   const rows = shipments.map(shipment => {
-    const address = state?.addresses?.find(a=>a.id===shipment.addressId) || shipment.address || {};
+    const address = shipment.addressSnapshot || shipment.address || state?.addresses?.find(a=>a.id===shipment.addressId && a.userId===shipment.userId) || {};
     const ids = state ? state.shipmentItems.filter(i=>i.shipmentId===shipment.id).map(i=>i.userCardId) : (shipment.userCardIds || []);
     const cards = state ? ids.map(uid=>{ const uc=state.userCards.find(c=>c.id===uid); const card=uc&&state.cards.find(c=>c.id===uc.cardId); return card ? `${card.name} (${card.rarity})` : uid; }).join(' | ') : ids.join(' | ');
     return [shipment.id,shipment.status,shipment.trackingNumber,shipment.createdAt,address.name,address.postalCode,address.prefecture,address.city,address.line1,address.line2,address.phone,cards].map(csvValue);
   });
   return [headers,...rows].map(row=>row.join(',')).join('\r\n')+'\r\n';
+}
+
+const ADDRESS_FIELDS = ['name', 'postalCode', 'prefecture', 'city', 'line1', 'line2', 'phone', 'isDefault'];
+const ADDRESS_REQUIRED = ['name', 'postalCode', 'prefecture', 'city', 'line1'];
+function normalizePostalCode(value) {
+  if (typeof value !== 'string') return null;
+  if (value.length > 32) return null;
+  const normalized = value.normalize('NFKC').replace(/[\s\u3000]+/g, '');
+  const digits = normalized.replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+  const raw = digits.replace(/-/g, '');
+  return /^\d{7}$/.test(raw) ? `${raw.slice(0, 3)}-${raw.slice(3)}` : null;
+}
+function normalizeAddress(address, { partial = false } = {}) {
+  if (!address || typeof address !== 'object' || Array.isArray(address)) throw new Error('invalid address');
+  for (const key of Object.keys(address)) if (!ADDRESS_FIELDS.includes(key)) throw new Error('invalid address field');
+  for (const value of Object.values(address)) if (typeof value === 'string' && /[\u0000-\u001f\u007f-\u009f]/.test(value)) throw new Error('invalid address field');
+  const result = {};
+  for (const key of ADDRESS_REQUIRED) {
+    if (partial && address[key] === undefined) continue;
+    if (typeof address[key] !== 'string' || !address[key].trim()) throw new Error('address fields must be non-empty strings');
+    result[key] = address[key].trim();
+  }
+  for (const key of ['name', 'prefecture', 'city', 'line1']) {
+    if (result[key] !== undefined && result[key].length > (key === 'line1' ? 200 : 100)) throw new Error('address field is too long');
+  }
+  if (address.postalCode !== undefined) {
+    const postal = normalizePostalCode(address.postalCode);
+    if (!postal) throw new Error('invalid postal code');
+    result.postalCode = postal;
+  }
+  for (const key of ['line2']) {
+    if (address[key] === undefined) { if (!partial) result[key] = ''; continue; }
+    if (typeof address[key] !== 'string' || /[\u0000-\u001f\u007f]/.test(address[key])) throw new Error('invalid address field');
+    if (address[key].length > 200) throw new Error('address field is too long');
+    result[key] = address[key].trim();
+  }
+  if (address.phone !== undefined) {
+    if (typeof address.phone !== 'string' || /[\u0000-\u001f\u007f]/.test(address.phone) || address.phone.length > 30 || (address.phone && !/^[0-9０-９+()\-\s]+$/.test(address.phone))) throw new Error('invalid phone');
+    result.phone = address.phone.trim();
+  } else if (!partial) result.phone = '';
+  if (address.isDefault !== undefined) {
+    if (typeof address.isDefault !== 'boolean') throw new Error('isDefault must be boolean');
+    result.isDefault = address.isDefault;
+  } else if (!partial) result.isDefault = false;
+  for (const value of Object.values(result)) if (typeof value === 'string' && /[\u0000-\u001f\u007f]/.test(value)) throw new Error('invalid address field');
+  if (!partial && ADDRESS_REQUIRED.some(key => result[key] === undefined)) throw new Error('complete address required');
+  return result;
 }
 export function paymentCsv(payments = []) {
   const headers = ['id', 'userId', 'email', 'status', 'amount', 'currency', 'points', 'paymentMethod', 'provider', 'providerPaymentId', 'createdAt', 'paidAt', 'paidAtEstimated', 'refundedAt', 'refundAmount'];
@@ -541,8 +588,26 @@ export class Store {
       return { balance: user.points, userCards: owned, cards: cards.map(publicCard) };
     });
   }
-  async addAddress(userId, address) { return this.atomic(state => { if (!address || !address.name || !address.postalCode || !address.prefecture || !address.city || !address.line1) throw new Error('complete address required'); const { name, postalCode, prefecture, city, line1, line2 = '', phone = '', isDefault = false } = address; if (isDefault) state.addresses.filter(a => a.userId === userId).forEach(a => { a.isDefault = false; }); const item={id:id('addr'),userId,name,postalCode,prefecture,city,line1,line2,phone,isDefault:Boolean(isDefault),createdAt:new Date().toISOString()}; state.addresses.push(item); return item; }); }
-  async createShipment(userId, userCardIds, addressId) { return this.atomic(state => { if(!Array.isArray(userCardIds)||!userCardIds.length||new Set(userCardIds).size!==userCardIds.length) throw new Error('invalid or duplicate card list'); const address=state.addresses.find(a=>a.id===addressId&&a.userId===userId); if(!address)throw new Error('address not found'); const cards=userCardIds.map(cardId=>state.userCards.find(c=>c.id===cardId&&c.userId===userId)); if(cards.some(c=>!c))throw new Error('card not found'); if(cards.some(c=>c.status!=='unprocessed'))throw new Error('card is not shippable'); const shipment={id:id('shp'),userId,addressId,status:'requested',createdAt:new Date().toISOString()}; state.shipments.push(shipment); cards.forEach(c=>{c.status='shipping_requested'; state.shipmentItems.push({id:id('shi'),shipmentId:shipment.id,userCardId:c.id});}); return {...shipment,userCardIds}; }); }
+  async addAddress(userId, address) { return this.atomic(state => { // Ignore legacy client attempts to supply server-owned identity fields.
+    const input = address && typeof address === 'object' ? Object.fromEntries(Object.entries(address).filter(([key]) => !['id', 'userId'].includes(key))) : address;
+    const normalized = normalizeAddress(input); if (normalized.isDefault) state.addresses.filter(a => a.userId === userId).forEach(a => { a.isDefault = false; }); const item={id:id('addr'),userId,...normalized,createdAt:new Date().toISOString()}; state.addresses.push(item); return item; }); }
+  async updateAddress(userId, addressId, patch) {
+    return this.atomic(state => {
+      const item = state.addresses.find(a => a.id === addressId && a.userId === userId);
+      if (!item) throw new Error('address not found');
+      const normalized = normalizeAddress(patch, { partial: true });
+      const merged = { ...item, ...normalized };
+      const previous = Object.fromEntries(ADDRESS_FIELDS.filter(key => item[key] !== undefined).map(key => [key, item[key]]));
+      const validated = normalizeAddress(Object.fromEntries(ADDRESS_FIELDS.filter(key => merged[key] !== undefined).map(key => [key, merged[key]])));
+      for (const shipment of state.shipments.filter(s => s.addressId === addressId && s.userId === userId && !s.addressSnapshot)) {
+        shipment.addressSnapshot = { name: previous.name, postalCode: previous.postalCode, prefecture: previous.prefecture, city: previous.city, line1: previous.line1, line2: previous.line2 || '', phone: previous.phone || '' };
+      }
+      if (validated.isDefault) state.addresses.filter(a => a.userId === userId && a.id !== addressId).forEach(a => { a.isDefault = false; });
+      Object.assign(item, validated);
+      return item;
+    });
+  }
+  async createShipment(userId, userCardIds, addressId, confirmedAddress = undefined) { return this.atomic(state => { if(!Array.isArray(userCardIds)||!userCardIds.length||new Set(userCardIds).size!==userCardIds.length) throw new Error('invalid or duplicate card list'); const address=state.addresses.find(a=>a.id===addressId&&a.userId===userId); if(!address)throw new Error('address not found'); const current = normalizeAddress(Object.fromEntries(ADDRESS_FIELDS.filter(key => address[key] !== undefined).map(key => [key, address[key]]))); if (confirmedAddress !== undefined) { const expected = normalizeAddress(confirmedAddress); for (const key of ['name','postalCode','prefecture','city','line1','line2','phone']) if (expected[key] !== current[key]) throw new Error('address changed; please review and retry'); } const cards=userCardIds.map(cardId=>state.userCards.find(c=>c.id===cardId&&c.userId===userId)); if(cards.some(c=>!c))throw new Error('card not found'); if(cards.some(c=>c.status!=='unprocessed'))throw new Error('card is not shippable'); const snapshot = { name:current.name, postalCode:current.postalCode, prefecture:current.prefecture, city:current.city, line1:current.line1, line2:current.line2 || '', phone:current.phone || '' }; const shipment={id:id('shp'),userId,addressId,addressSnapshot:snapshot,status:'requested',createdAt:new Date().toISOString()}; state.shipments.push(shipment); cards.forEach(c=>{c.status='shipping_requested'; state.shipmentItems.push({id:id('shi'),shipmentId:shipment.id,userCardId:c.id});}); return {...shipment,userCardIds}; }); }
   async updateShipment(shipmentId, { status, trackingNumber } = {}) {
     return this.atomic(state => {
       const allowed = new Set(['requested', 'processing', 'shipped', 'canceled']);
@@ -563,7 +628,7 @@ export class Store {
   }
   listShipments({ status = '', userId = '' } = {}) {
     return this.state.shipments.filter(s => (!status || s.status === status) && (!userId || s.userId === userId)).map(s => {
-      const address = this.state.addresses.find(a => a.id === s.addressId);
+      const address = s.addressSnapshot || this.state.addresses.find(a => a.id === s.addressId && a.userId === s.userId);
       const items = this.state.shipmentItems.filter(i => i.shipmentId === s.id);
       const cards = items.map(i => { const uc=this.state.userCards.find(c=>c.id===i.userCardId); const card=uc&&this.state.cards.find(c=>c.id===uc.cardId); return { userCardId:i.userCardId, card:card ? publicCard(card) : null }; });
       return clone({ ...s, address: address ? {...address} : null, items, cards });

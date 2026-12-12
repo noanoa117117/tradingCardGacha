@@ -19,7 +19,7 @@ npm start
 - `GET /api/packs`, `GET /api/packs/:id`（残口数・レアリティ別確率）
 - `POST /api/draw`（`packId`, `quantity`; 1/10/残り全部に対応）
 - `GET /api/cards`, `POST /api/cards/redeem`, `GET /api/transactions`
-- `GET/POST /api/addresses`, `GET/POST /api/shipments`
+- `GET/POST /api/addresses`, `PATCH /api/addresses/:id`（本人の住所修正）, `GET/POST /api/shipments`
 - `GET /api/effects`
 - `POST /api/admin/auth/login`（メール・パスワード・6桁TOTP）, `POST /api/admin/auth/logout`, `GET /api/admin/environment`
 - `POST /api/admin/points`（ownerのみ、理由必須、開発/本番確認）, `GET /api/admin/users`（email/id/phone検索）, `GET /api/admin/users/:id`（購入・抽選・カード・発送履歴）, `PATCH /api/admin/users/:id`（凍結/解除/退会）, `GET /api/admin/draws` / `GET /api/admin/draws.csv`（user/pack/期間/rarity）, `GET /api/admin/inventory`（管理専用の残口・レア残数）, `GET /api/admin/anomalies`（表示のみ）, `GET /api/admin/audit-logs`
@@ -39,6 +39,10 @@ npm start
 管理操作は `adminAuditLogs` に追記専用で保存され、actor/action/target/before/after/IP/日時/理由を記録します。ポイント操作は `pointTransactions` と監査ログ、残高を同一Mutexトランザクションで更新し、owner以外は操作できません。ユーザーの凍結・解除・退会、抽選ログの条件検索/CSV、管理専用レア残数、簡易高額当選検知（自動凍結なし）を提供します。ポイント操作、パック停止、管理者変更などは理由必須です。本番の破壊操作は `confirmProduction: true` と理由がなければサーバーが拒否します。開発用・本番用は `ADMIN_ENV` と `GACHA_DATA_FILE` を別デプロイで分け、1画面内のDB切替は行いません。
 
 ## 残課題
+
+住所は入力形式・長さを検証し、発送直前に宛名・住所・電話・対象カードを確認／修正できます。発送時の住所は履歴・ラベルCSV用に保持し、後日の住所編集で変わりません。外部住所APIは接続していません。
+
+人間側の公開・審査・外部サービス確認タスクは [docs/human-tasks.md](docs/human-tasks.md) に整理しています。Issue #10/#11 のオーナーコメントに基づく記録であり、PSP・法務の承認や住所機能の受入完了を示すものではありません。
 
 Stripe決済、SMS/メール認証、動画ファイルの実ストレージ・自動リサイズ、パスワードリセット、管理画面フル機能、購入上限、保管期限による自動還元は未実装です。画像/動画はローカルMVPでは外部URLまたは検証済みdata URLを保持し、実ファイルのリサイズ・配信はストレージ/CDN導入時の残課題としています。発送ステータス更新と抽選ログCSVエクスポート、管理者P0認証・監査基盤、カード/パック/演出の管理API、P2ユーザー/ポイント/在庫モニタAPIは実装済みです。決済・本人確認・動画ストレージ・本番の秘密管理は外部サービス連携が必要なため、ローカルMVPでは偽の成功応答を返しません。
 
